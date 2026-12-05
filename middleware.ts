@@ -709,6 +709,22 @@ function waEscapeHtml(s: string): string {
 // Server-side safety net: ANY attempt to reach Shopify checkout on the branch
 // (typed URL, missed button, express-checkout redirect, cached page) lands here
 // instead — a payment-method picker that sends the order to WhatsApp.
+// Prices on the branch are USD-only (user law, Oct 14 2026). Shopify picks
+// the storefront currency from the visitor's cart_currency / localization
+// cookies (set from IP geolocation on the origin) — on Dec 5 2026 a
+// European session flipped branch prices to EUR, and the shared HTML cache
+// then served those EUR pages to everyone. Pin both cookies to US/USD on
+// every origin fetch so the currency can never drift, whatever the
+// visitor's own cookies say.
+function usdCookie(req: NextRequest): string {
+  const raw = req.headers.get("cookie") || "";
+  const kept = raw
+    .split(/;\s*/)
+    .filter((c) => c && !/^(cart_currency|localization)=/i.test(c));
+  kept.push("cart_currency=USD", "localization=US");
+  return kept.join("; ");
+}
+
 async function checkoutPicker(req: NextRequest, cfg?: BranchConfig): Promise<NextResponse> {
   const config = cfg ?? (await getBranchConfig(req));
   const METHODS = enabledMethods(config);
@@ -719,7 +735,7 @@ async function checkoutPicker(req: NextRequest, cfg?: BranchConfig): Promise<Nex
       `${ORIGIN}/cart.js`,
       {
         headers: {
-          cookie: req.headers.get("cookie") || "",
+          cookie: usdCookie(req),
           accept: "application/json",
           "user-agent": req.headers.get("user-agent") || "Mozilla/5.0",
         },
@@ -1012,10 +1028,19 @@ export async function middleware(req: NextRequest) {
   const target = `${ORIGIN}${url.pathname}${url.search}`;
 
   const fwd = new Headers();
-  for (const h of ["cookie", "user-agent", "accept", "accept-language", "referer", "content-type"]) {
+  for (const h of ["cookie", "user-agent", "accept", "referer", "content-type"]) {
     const v = req.headers.get(h);
     if (v) fwd.set(h, v);
   }
+  // NOTE: accept-language is deliberately NOT forwarded. Shopify Markets
+  // treats ANY Accept-Language header on a request from our (German)
+  // server IP as an EU-market visit and prices the whole page in EUR —
+  // with no such header it serves the shop default, USD (proven Dec 5
+  // 2026: same URL, header present → "currency":"EUR", absent → "USD").
+  // Every real browser sends the header, so forwarding it flipped all
+  // branch prices to EUR; the shared HTML cache then spread them to
+  // everyone. The origin theme is English-only, so nothing is lost.
+  fwd.set("cookie", usdCookie(req));
 
   const ua = req.headers.get("user-agent") || "";
   const isBot = CRAWLER_UA.test(ua);
